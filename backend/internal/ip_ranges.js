@@ -107,11 +107,22 @@ const internalIpRanges = {
 						return true;
 					});
 
-					return internalIpRanges.generateConfig(clean_ip_ranges).then(() => {
-						if (internalIpRanges.iteration_count) {
-							// Reload nginx
-							return internalNginx.reload();
+					return internalIpRanges.generateConfig(clean_ip_ranges).then((changed) => {
+						if (!changed) {
+							return;
 						}
+						// nginx is started in parallel with the backend, so on a fresh container it has
+						// already loaded the empty ip_ranges.conf shipped in the image. Without a reload
+						// the CDN ranges are not trusted until the next timer run (6 hours later), so
+						// real_ip_header (e.g. CF-Connecting-IP) is ignored and access lists see the CDN
+						// edge address instead of the client.
+						return internalNginx.reload().catch((err) => {
+							if (internalIpRanges.iteration_count) {
+								throw err;
+							}
+							// nginx may not be running yet at boot; it reads the new file when it starts
+							logger.warn(`Could not reload nginx after writing IP ranges: ${err.message}`);
+						});
 					});
 				})
 				.then(() => {
@@ -127,7 +138,7 @@ const internalIpRanges = {
 
 	/**
 	 * @param   {Array}  ip_ranges
-	 * @returns {Promise}
+	 * @returns {Promise<Boolean>}  true when the file content changed
 	 */
 	generateConfig: (ip_ranges) => {
 		const renderEngine = utils.getRenderEngine();
@@ -144,6 +155,16 @@ const internalIpRanges = {
 			renderEngine
 				.parseAndRender(template, { ip_ranges: ip_ranges })
 				.then((config_text) => {
+					let current = null;
+					try {
+						current = fs.readFileSync(filename, { encoding: "utf8" });
+					} catch (_err) {
+						// file doesn't exist yet
+					}
+					if (current === config_text) {
+						resolve(false);
+						return;
+					}
 					fs.writeFileSync(filename, config_text, { encoding: "utf8" });
 					resolve(true);
 				})
